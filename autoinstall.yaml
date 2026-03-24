@@ -1,0 +1,64 @@
+#cloud-config
+# ============================================================
+#  Ubuntu 25 Autoinstall — ClawdBot Server
+#  Bootloader entry: "clawdbot server" instead of "Ubuntu"
+# ============================================================
+
+autoinstall:
+  version: 1
+
+  # ── Locale & Keyboard ─────────────────────────────────────
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+
+  # ── Network (DHCP on first NIC) ───────────────────────────
+  network:
+    version: 2
+    ethernets:
+      enp0s3:                        # change to your NIC name if needed
+        dhcp4: true
+
+  # ── Storage (whole-disk LVM) ──────────────────────────────
+  storage:
+    layout:
+      name: lvm
+
+  # ── Identity ──────────────────────────────────────────────
+  identity:
+    hostname: clawdbot-server
+    username: clawdbot
+    # Generate a hash with:  openssl passwd -6 'yourpassword'
+    password: "$6$CHANGEME$replacethiswitharealhashedpassword"
+
+  # ── SSH ───────────────────────────────────────────────────
+  ssh:
+    install-server: true
+    allow-pw: true
+
+  # ── Packages ──────────────────────────────────────────────
+  packages:
+    - curl
+    - vim
+    - htop
+
+  # ── GRUB Bootloader Name Customisation ────────────────────
+  #  GRUB_DISTRIBUTOR controls what appears in the boot menu.
+  #  We patch /etc/default/grub in late-commands, then
+  #  regenerate the GRUB config so the entry reads
+  #  "clawdbot server" instead of "Ubuntu".
+  late-commands:
+    # 1. Replace GRUB_DISTRIBUTOR value
+    - |
+      sed -i 's/^GRUB_DISTRIBUTOR=.*/GRUB_DISTRIBUTOR="clawdbot server"/' \
+        /target/etc/default/grub
+
+    # 2. Rebuild GRUB menu entries
+    - curtin in-target --target=/target -- update-grub
+
+    # 3. (Optional) Confirm the change landed
+    - grep GRUB_DISTRIBUTOR /target/etc/default/grub
+
+  # ── Updates & reboot ──────────────────────────────────────
+  updates: security          # 'all' for full upgrade during install
+  reboot-after-install: true
