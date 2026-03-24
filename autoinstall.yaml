@@ -1,7 +1,13 @@
 #cloud-config
 # ============================================================
 #  Ubuntu 25 Autoinstall — ClawdBot Server
-#  Bootloader entry: "clawdbot server" instead of "Ubuntu"
+#  Target drive : nvme1n1  (Ubuntu 25 / ClawdBot)
+#  Other drives : Ubuntu 24 + Windows on separate disk
+#                 → left completely untouched
+#  Boot strategy: own EFI partition on nvme1n1, os-prober
+#                 discovers Ubuntu 24 + Windows so all three
+#                 OSes appear in the nvme1n1 GRUB menu.
+#                 efibootmgr sets nvme1n1 as boot priority #1.
 # ============================================================
 
 autoinstall:
@@ -19,10 +25,112 @@ autoinstall:
       enp0s3:                        # change to your NIC name if needed
         dhcp4: true
 
-  # ── Storage (whole-disk LVM) ──────────────────────────────
+  # ── Storage — explicit layout pinned to nvme1n1 ───────────
+  #  Uses a manual config so we can hard-pin the target disk
+  #  and never touch any other drive.
+  #
+  #  Partition table:
+  #    nvme1n1p1  550 MB   EFI  (fat32)
+  #    nvme1n1p2  1 GB     /boot (ext4)
+  #    nvme1n1p3  REST     LVM VG → root + swap
   storage:
-    layout:
-      name: lvm
+    config:
+      # ── Disk ──────────────────────────────────────────────
+      - id: disk-nvme1n1
+        type: disk
+        ptable: gpt
+        path: /dev/nvme1n1
+        wipe: superblock-recursive     # wipes only THIS disk
+        preserve: false
+        grub_device: true              # install GRUB here
+
+      # ── EFI partition ─────────────────────────────────────
+      - id: part-efi
+        type: partition
+        device: disk-nvme1n1
+        size: 550M
+        flag: boot
+        preserve: false
+
+      - id: format-efi
+        type: format
+        volume: part-efi
+        fstype: fat32
+        label: ESP-CLAWDBOT
+
+      - id: mount-efi
+        type: mount
+        device: format-efi
+        path: /boot/efi
+
+      # ── /boot partition ───────────────────────────────────
+      - id: part-boot
+        type: partition
+        device: disk-nvme1n1
+        size: 1G
+        preserve: false
+
+      - id: format-boot
+        type: format
+        volume: part-boot
+        fstype: ext4
+        label: BOOT-CLAWDBOT
+
+      - id: mount-boot
+        type: mount
+        device: format-boot
+        path: /boot
+
+      # ── LVM physical volume (rest of disk) ────────────────
+      - id: part-lvm
+        type: partition
+        device: disk-nvme1n1
+        size: -1                       # use all remaining space
+        preserve: false
+
+      - id: vg-clawdbot
+        type: lvm_volgroup
+        name: vg-clawdbot
+        devices: [part-lvm]
+        preserve: false
+
+      # ── swap logical volume (8 GB) ────────────────────────
+      - id: lv-swap
+        type: lvm_partition
+        volgroup: vg-clawdbot
+        name: lv-swap
+        size: 8G
+        preserve: false
+
+      - id: format-swap
+        type: format
+        volume: lv-swap
+        fstype: swap
+        label: SWAP-CLAWDBOT
+
+      - id: mount-swap
+        type: mount
+        device: format-swap
+        path: none
+
+      # ── root logical volume (remaining space) ─────────────
+      - id: lv-root
+        type: lvm_partition
+        volgroup: vg-clawdbot
+        name: lv-root
+        size: -1
+        preserve: false
+
+      - id: format-root
+        type: format
+        volume: lv-root
+        fstype: ext4
+        label: ROOT-CLAWDBOT
+
+      - id: mount-root
+        type: mount
+        device: format-root
+        path: /
 
   # ── Identity ──────────────────────────────────────────────
   identity:
@@ -41,24 +149,56 @@ autoinstall:
     - curl
     - vim
     - htop
+    - os-prober            # needed to detect Ubuntu 24 + Windows
 
-  # ── GRUB Bootloader Name Customisation ────────────────────
-  #  GRUB_DISTRIBUTOR controls what appears in the boot menu.
-  #  We patch /etc/default/grub in late-commands, then
-  #  regenerate the GRUB config so the entry reads
-  #  "clawdbot server" instead of "Ubuntu".
+  # ── Late Commands ─────────────────────────────────────────
   late-commands:
-    # 1. Replace GRUB_DISTRIBUTOR value
-    - |
-      sed -i 's/^GRUB_DISTRIBUTOR=.*/GRUB_DISTRIBUTOR="clawdbot server"/' \
+
+    # 1. Set custom bootloader name
+    - sed -i 's/^GRUB_DISTRIBUTOR=.*/GRUB_DISTRIBUTOR="clawdbot server"/'
         /target/etc/default/grub
 
-    # 2. Rebuild GRUB menu entries
+    # 2. Enable os-prober so GRUB finds Ubuntu 24 + Windows
+    #    on the other drive and adds them to the boot menu
+    - >-
+      grep -q '^GRUB_DISABLE_OS_PROBER' /target/etc/default/grub
+      && sed -i 's/^GRUB_DISABLE_OS_PROBER=.*/GRUB_DISABLE_OS_PROBER=false/'
+           /target/etc/default/grub
+      || echo 'GRUB_DISABLE_OS_PROBER=false' >> /target/etc/default/grub
+
+    # 3. Give ClawdBot a unique, descriptive default title so it
+    #    doesn't clash with Ubuntu 24's "Ubuntu" entry label
+    - >-
+      grep -q '^GRUB_DEFAULT' /target/etc/default/grub
+      && sed -i 's/^GRUB_DEFAULT=.*/GRUB_DEFAULT=0/'
+           /target/etc/default/grub
+      || echo 'GRUB_DEFAULT=0' >> /target/etc/default/grub
+
+    # 4. Rebuild GRUB config (picks up os-prober + name change)
     - curtin in-target --target=/target -- update-grub
 
-    # 3. (Optional) Confirm the change landed
-    - grep GRUB_DISTRIBUTOR /target/etc/default/grub
+    # 5. Re-install GRUB EFI stub to nvme1n1 with the ClawdBot
+    #    label so the UEFI firmware sees a distinct, named entry
+    #    and stops defaulting to the other drive's bootloader
+    - curtin in-target --target=/target -- grub-install
+        --target=x86_64-efi
+        --efi-directory=/boot/efi
+        --bootloader-id="clawdbot server"
+        --recheck
+        /dev/nvme1n1
+
+    # 6. Final update-grub after grub-install to ensure cfg is fresh
+    - curtin in-target --target=/target -- update-grub
+
+    # 7. Move nvme1n1 ClawdBot EFI entry to boot slot #1
+    - |
+      BOOTNUM=$(efibootmgr | grep -i 'clawdbot' | grep -oP '(?<=Boot)[0-9A-F]{4}' | head -1)
+      [ -n "$BOOTNUM" ] && efibootmgr --bootorder "$BOOTNUM" --verbose || echo "EFI entry not found, skipping reorder"
+
+    # 8. Sanity-check — confirm key grub settings
+    - grep -E 'GRUB_DISTRIBUTOR|GRUB_DISABLE_OS_PROBER|GRUB_DEFAULT'
+        /target/etc/default/grub
 
   # ── Updates & reboot ──────────────────────────────────────
-  updates: security          # 'all' for full upgrade during install
+  updates: security
   reboot-after-install: true
